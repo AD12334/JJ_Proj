@@ -40,7 +40,7 @@ import tensorflow as tf
 from tensorflow.keras import layers, models, optimizers
 import numpy as np
 from collections import deque
-from gymnasium.wrappers import RecordVideo
+from gymnasium.wrappers import RecordVideo,AtariPreprocessing
 import os, csv, json, pickle, logging
 from datetime import datetime
 
@@ -69,7 +69,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("dqn")
 
-env = gym.make("ALE/SpaceInvaders-v5", render_mode="rgb_array") # load our space invaders as a rgb array
+env = gym.make("ALE/SpaceInvaders-v5",frameskip = 3, render_mode="rgb_array") # load our space invaders as a rgb array
+env = AtariPreprocessing(env,frame_skip=4,screen_size=84,grayscale_obs=True,scale_obs=True)
 observation, info = env.reset() #reset the environment
 pygame.init() # initialise pygame for rendering
 
@@ -90,9 +91,6 @@ def plot_environment(env, figsize=(4, 5.25)):
     plt.axis("off")
     return img
 
-plot_environment(env) # plot our initial image
-plt.show()
-
 envs = gym.envs.registry # envs is a dictionary of all atari games
 envs["ALE/SpaceInvaders-v5"] # obtain information on space invaders
 
@@ -111,14 +109,6 @@ def preprocess_state(img):
     img = tf.image.rgb_to_grayscale(img)
     img = tf.cast(img, tf.float32) / 255
     return img
-
-img = env.render()
-gray_img = preprocess_state(img)
-plt.imshow(tf.squeeze(gray_img), cmap="gray")  # drop the channel dim, use a grey colour map
-plt.axis('off')
-plt.show()
-
-img.shape
 
 """### Network Structure
 
@@ -164,7 +154,7 @@ class DQN:
         self.epsilon_decay = epsilon_decay
         self.epsilon_min = epsilon_min
         self.threshold = threshold
-        self.memory = deque(maxlen=500_000)
+        self.memory = deque(maxlen=100_000)  # ~5.6 GB with uint8 frame stacks
         self.gamma = gamma
         self.model = self.build_model(
             height, width, channels, action_size, alpha, alpha_decay, seed
@@ -212,18 +202,29 @@ class DQN:
         if len(memory) < batch_size:
             return
         minibatch = random.sample(memory, batch_size)
-        states = np.concatenate([s for s, _, _, _, _ in minibatch])
-        next_states = np.concatenate([n for _, _, _, n, _ in minibatch])
-        q = self.model.predict(states, verbose=0)
-        q_next = self.model_target.predict(next_states, verbose=0)
-        for j, (_, action, reward, _, done) in enumerate(minibatch):
-            q[j][action] = reward if done else reward + self.gamma * np.max(q_next[j])
+        # frames are stored as uint8, convert back to float32 in [0, 1]
+        states = np.concatenate([m[0] for m in minibatch]).astype(np.float32) / 255
+        actions = np.array([m[1] for m in minibatch])
+        rewards = np.array([m[2] for m in minibatch], dtype=np.float32)
+        next_states = np.concatenate([m[3] for m in minibatch]).astype(np.float32) / 255
+        dones = np.array([m[4] for m in minibatch], dtype=np.float32)
+        # direct model calls avoid the heavy per-call overhead of predict()/fit()
+        q = self.model(states, training=False).numpy()
+        q_next = self.model_target(next_states, training=False).numpy()
+        q[np.arange(batch_size), actions] = rewards + (1 - dones) * self.gamma * q_next.max(axis=1)
         # backpropagation
-        history = self.model.fit(states, q, verbose=0)
-        return history.history["loss"][0]
+        loss = self.model.train_on_batch(states, q)
+        return float(loss)
+
+    @staticmethod
+    def to_uint8(state):
+        return np.round(np.asarray(state) * 255).astype(np.uint8)
 
     def remember(self, state, action, reward, next_state, done):
-        return self.memory.append((state, action, reward, next_state, done))
+        # store as uint8 numpy arrays (4x smaller than float32, and kept in CPU RAM not GPU memory)
+        return self.memory.append(
+            (self.to_uint8(state), action, reward, self.to_uint8(next_state), done)
+        )
 
     def train(self):
         scores = deque(maxlen=100)
@@ -236,8 +237,8 @@ class DQN:
                         "mean_100", "epsilon", "mean_loss"])
         for e in range(self.epochs):
             obs, info = self.env.reset()
-            state = preprocess_state(obs)
-            state = combine_images(state, state)
+            state = combine_images(obs, obs)
+            lives=info["lives"]
             done = False
             i = 0
             losses, ep_steps = [], 0
@@ -245,19 +246,23 @@ class DQN:
                 action = self.choose_action(state)
                 next_state, reward, terminated, truncated, info = self.env.step(action)
                 done = (terminated or truncated)
-                next_state = preprocess_state(next_state)
                 next_state = combine_images(state, next_state)
                 #print(next_state.shape)
                 # storing terminated instead of done is slightly more correct
                 # we changes reward to np.sign(reward) so it only remembers  the sign instead of the value
-                self.remember(state, action, np.sign(reward), next_state, done)
+                life_lost = info["lives"] < lives
+                if life_lost:
+                    print("Penalised for death")
+                lives = info["lives"]
+                shaped_reward = np.sign(reward) -1.0 if life_lost else np.sign(reward)
+                self.remember(state, action, shaped_reward, next_state, done)
                 state = next_state
                 self.epsilon = max(self.epsilon_min, self.epsilon_decay * self.epsilon)
                 i += reward
                 step += 1
                 ep_steps += 1
                 if step > 50000 and step % 4 == 0:
-                    loss = self.replay(32, self.memory)
+                    loss = self.replay(128, self.memory) # Increasing from 32
                     if loss is not None:
                         losses.append(loss)
                 if step % 10000 == 0:
@@ -279,7 +284,7 @@ class DQN:
                 best_mean = mean_score
                 self.model.save(f"{RUN_DIR}/best.keras")
                 
-            if mean_score >= self.threshold:
+            if len(scores) == scores.maxlen and mean_score >= self.threshold:
                 print('Solved after {} trials '.format(e))
                 break
             if e % 5 == 0:
@@ -295,9 +300,9 @@ N_OUTPUTS = 6
 EPOCHS = 1000
 EPSILON = 0.99
 EPSILON_DECAY = 0.99999
-THRESHOLD = 9000
-EPSILON_MIN = 0.05
-LEARNING_RATE = 0.0001
+THRESHOLD = 1000
+EPSILON_MIN = 0.025
+LEARNING_RATE = 0.001
 ALPHA_DECAY = 0
 GAMMA = 0.99
 
@@ -305,7 +310,7 @@ train_env = RecordVideo(
     env,
     video_folder=f"{RUN_DIR}/videos/training",
     name_prefix="space_invaders",
-    episode_trigger=lambda ep: ep % 5 == 0,   # episodes 0, 5, 10, 15
+    episode_trigger=lambda ep: ep % 50 == 0,   # episodes 0, 50, 100, 150
 ) # Record episodes
 
 dqn = DQN(
@@ -333,18 +338,19 @@ avg_scores = dqn.train()
 
 train_env.close()   # flushes the last video to disk
 
-eval_env = gym.make("ALE/SpaceInvaders-v5", render_mode="rgb_array")
+eval_env = gym.make("ALE/SpaceInvaders-v5", render_mode="rgb_array",frameskip=3)
+eval_env = AtariPreprocessing(eval_env,frame_skip=4,screen_size=84,grayscale_obs=True,scale_obs=True)
 eval_env = RecordVideo(eval_env, video_folder=f"{RUN_DIR}/videos/eval",
                        name_prefix="trained", episode_trigger=lambda ep: True)
 
 for ep in range(3):
     obs, info = eval_env.reset()
-    state = combine_images(preprocess_state(obs), preprocess_state(obs))
+    state = combine_images(obs,obs)
     done, total = False, 0
     while not done:
-        action = dqn.choose_action(state, epsilon=0.0)   # greedy, no exploring
+        action = dqn.choose_action(state, epsilon=0.05)   # standard eval epsilon, avoids getting stuck
         obs, reward, terminated, truncated, info = eval_env.step(action)
-        state = combine_images(state, preprocess_state(obs))
+        state = combine_images(state,obs)
         total += reward
         done = terminated or truncated
     print(f"Eval episode {ep}: score {total}")
@@ -361,6 +367,8 @@ plt.savefig(f"{RUN_DIR}/avg_scores.png", dpi=150)
 # Evaluation of Results
 
 # Research
+
+# When we add a penalty for death, the shooter plays like a wuss
 
 # Statement of Work
 
