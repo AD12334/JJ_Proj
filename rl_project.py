@@ -46,17 +46,30 @@ from datetime import datetime
 
 gym.register_envs(ale_py)
 
+"""### GPU Check
+Make sure TensorFlow is using the server's NVIDIA GPU (this must run before anything else touches the GPU)
+"""
+
+import subprocess
+try:
+    print(subprocess.run(["nvidia-smi"], capture_output=True, text=True).stdout)  # driver, CUDA version, GPU memory
+except FileNotFoundError:
+    print("nvidia-smi not found - NVIDIA driver is not installed on this machine")
+
 print("TensorFlow version:", tf.__version__)
-print("GPUs detected:", tf.config.list_physical_devices('GPU'))
-
+print("Built with CUDA:", tf.test.is_built_with_cuda())
 gpus = tf.config.list_physical_devices('GPU')
+assert gpus, ("No NVIDIA GPU visible to TensorFlow - install the CUDA build "
+              "(pip install 'tensorflow[and-cuda]') and check CUDA_VISIBLE_DEVICES")
+for gpu in gpus:
+    tf.config.experimental.set_memory_growth(gpu, True)  # only take GPU memory as it is needed
+    print("Using NVIDIA GPU:", gpu.name, tf.config.experimental.get_device_details(gpu).get("device_name"))
 
-if gpus:
-    print("Using NVIDIA GPU:", gpus[0])
-    for gpu in gpus:
-        tf.config.experimental.set_memory_growth(gpu, True)
-else:
-    print("No GPU detected. Using CPU.")
+# run a small op and confirm it actually executed on the GPU
+x = tf.random.normal((1024, 1024))
+y = tf.matmul(x, x)
+print("Test matmul ran on:", y.device)
+assert "GPU" in y.device, "TensorFlow is running on the CPU, not the GPU"
 
 RUN_DIR = f"runs/{datetime.now():%Y%m%d_%H%M%S}"
 os.makedirs(f"{RUN_DIR}/checkpoints", exist_ok=True)
@@ -69,7 +82,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("dqn")
 
-env = gym.make("ALE/SpaceInvaders-v5",frameskip = 3, render_mode="rgb_array") # load our space invaders as a rgb array
+# frameskip=1 here because AtariPreprocessing does the frame skipping (it raises an error if both skip)
+env = gym.make("ALE/SpaceInvaders-v5", frameskip=1, render_mode="rgb_array") # load our space invaders as a rgb array
 env = AtariPreprocessing(env,frame_skip=4,screen_size=84,grayscale_obs=True,scale_obs=True)
 observation, info = env.reset() #reset the environment
 pygame.init() # initialise pygame for rendering
@@ -125,9 +139,40 @@ def combine_images(img1, img2, m=4):
 
 """### Implementation"""
 
-gray_img.shape
-
 env.action_space.n
+
+class ReplayBuffer:
+    """Pre-allocated numpy ring buffer. Much faster to sample from than a deque at this size,
+    and only stores the newest frame of next_state (the other 3 frames are already in state)."""
+    def __init__(self, capacity, height, width, channels):
+        self.capacity = capacity
+        self.states = np.zeros((capacity, height, width, channels), dtype=np.uint8)
+        self.next_frames = np.zeros((capacity, height, width), dtype=np.uint8)
+        self.actions = np.zeros(capacity, dtype=np.int32)
+        self.rewards = np.zeros(capacity, dtype=np.float32)
+        self.dones = np.zeros(capacity, dtype=np.float32)
+        self.idx = 0
+        self.size = 0
+
+    def __len__(self):
+        return self.size
+
+    def append(self, state, action, reward, next_state, done):
+        self.states[self.idx] = state[0]
+        self.next_frames[self.idx] = next_state[0, :, :, -1]
+        self.actions[self.idx] = action
+        self.rewards[self.idx] = reward
+        self.dones[self.idx] = done
+        self.idx = (self.idx + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def sample(self, batch_size):
+        idx = np.random.randint(0, self.size, size=batch_size)
+        states = self.states[idx]
+        next_states = np.concatenate([states[..., 1:], self.next_frames[idx][..., None]], axis=-1)
+        # frames are stored as uint8, convert back to float32 in [0, 1]
+        return (states.astype(np.float32) / 255, self.actions[idx], self.rewards[idx],
+                next_states.astype(np.float32) / 255, self.dones[idx])
 
 class DQN:
     def __init__(
@@ -145,6 +190,12 @@ class DQN:
         alpha,
         alpha_decay,
         gamma,
+        max_steps,
+        buffer_size,
+        batch_size,
+        learning_starts,
+        train_freq,
+        target_update,
         seed=42,
     ):
         self.env = env
@@ -154,16 +205,24 @@ class DQN:
         self.epsilon_decay = epsilon_decay
         self.epsilon_min = epsilon_min
         self.threshold = threshold
-        self.memory = deque(maxlen=100_000)  # ~5.6 GB with uint8 frame stacks
+        self.max_steps = max_steps
+        self.batch_size = batch_size
+        self.learning_starts = learning_starts
+        self.train_freq = train_freq
+        self.target_update = target_update
+        self.memory = ReplayBuffer(buffer_size, height, width, channels)
         self.gamma = gamma
         self.model = self.build_model(
             height, width, channels, action_size, alpha, alpha_decay, seed
         )
         self.model_target = self.build_target_model()
+        self.optimizer = self.model.optimizer
+        self.optimizer.build(self.model.trainable_variables)
+        self.loss_fn = tf.keras.losses.Huber()
 
     def build_model(self, height, width, channels, action_size, alpha, alpha_decay, seed):
         tf.random.set_seed(seed)  # extra code – ensures reproducibility on the CPU
-        # input = (84,84,3)
+        # input = (84,84,4)
 
         model = tf.keras.Sequential([
             layers.Input(shape=(height, width, channels)),
@@ -173,14 +232,16 @@ class DQN:
             layers.Conv2D(64, kernel_size=3, strides=1, activation='elu', padding='valid'),
             #layers.MaxPooling2D(),
             layers.Flatten(),
-            layers.Dense(256, activation="elu"),
+            layers.Dense(512, activation="elu"),
             layers.Dense(action_size, activation='linear')
         ])
 
         lr_schedule = optimizers.schedules.InverseTimeDecay(
             initial_learning_rate=alpha, decay_steps=1, decay_rate=alpha_decay
         )
-        model.compile(loss=tf.keras.losses.Huber(), optimizer=optimizers.Adam(learning_rate=lr_schedule))
+        # epsilon=1.5e-4 and gradient clipping are the standard Adam settings for DQN (Dopamine/Rainbow)
+        model.compile(loss=tf.keras.losses.Huber(),
+                      optimizer=optimizers.Adam(learning_rate=lr_schedule, epsilon=1.5e-4, clipnorm=10.0))
 
         return model
 
@@ -189,31 +250,38 @@ class DQN:
         target.set_weights(self.model.get_weights())
         return target
 
+    @tf.function
+    def q_values(self, state):
+        return self.model(state, training=False)
+
     def choose_action(self, state, epsilon=None): #epsilon is the probability of exploring a random action
         if epsilon is None:
             epsilon = self.epsilon
         if np.random.rand() < epsilon:
             return np.random.randint(self.action_size)  # random action
         else:
-            Q_values = self.model(state, training=False)[0].numpy()
+            Q_values = self.q_values(state)[0].numpy()
             return Q_values.argmax()  # optimal action according to the DQN
+
+    @tf.function
+    def train_step(self, states, actions, rewards, next_states, dones):
+        # Double DQN: online network picks the next action, target network evaluates it
+        next_actions = tf.argmax(self.model(next_states, training=False), axis=1, output_type=tf.int32)
+        q_next = tf.gather(self.model_target(next_states, training=False), next_actions, batch_dims=1)
+        targets = rewards + (1 - dones) * self.gamma * q_next
+        with tf.GradientTape() as tape:
+            q = tf.gather(self.model(states, training=True), actions, batch_dims=1)
+            loss = self.loss_fn(targets, q)
+        # backpropagation
+        grads = tape.gradient(loss, self.model.trainable_variables)
+        self.optimizer.apply_gradients(zip(grads, self.model.trainable_variables))
+        return loss
 
     def replay(self, batch_size, memory):
         if len(memory) < batch_size:
             return
-        minibatch = random.sample(memory, batch_size)
-        # frames are stored as uint8, convert back to float32 in [0, 1]
-        states = np.concatenate([m[0] for m in minibatch]).astype(np.float32) / 255
-        actions = np.array([m[1] for m in minibatch])
-        rewards = np.array([m[2] for m in minibatch], dtype=np.float32)
-        next_states = np.concatenate([m[3] for m in minibatch]).astype(np.float32) / 255
-        dones = np.array([m[4] for m in minibatch], dtype=np.float32)
-        # direct model calls avoid the heavy per-call overhead of predict()/fit()
-        q = self.model(states, training=False).numpy()
-        q_next = self.model_target(next_states, training=False).numpy()
-        q[np.arange(batch_size), actions] = rewards + (1 - dones) * self.gamma * q_next.max(axis=1)
-        # backpropagation
-        loss = self.model.train_on_batch(states, q)
+        # whole update runs as one compiled graph on the GPU, avoids the overhead of predict()/fit()
+        loss = self.train_step(*memory.sample(batch_size))
         return float(loss)
 
     @staticmethod
@@ -223,7 +291,7 @@ class DQN:
     def remember(self, state, action, reward, next_state, done):
         # store as uint8 numpy arrays (4x smaller than float32, and kept in CPU RAM not GPU memory)
         return self.memory.append(
-            (self.to_uint8(state), action, reward, self.to_uint8(next_state), done)
+            self.to_uint8(state), action, reward, self.to_uint8(next_state), done
         )
 
     def train(self):
@@ -248,28 +316,25 @@ class DQN:
                 done = (terminated or truncated)
                 next_state = combine_images(state, next_state)
                 #print(next_state.shape)
-                # storing terminated instead of done is slightly more correct
+                # store terminated instead of done, a time-limit cut-off is not a real end state
                 # we changes reward to np.sign(reward) so it only remembers  the sign instead of the value
                 life_lost = info["lives"] < lives
-                if life_lost:
-                    print("Penalised for death")
                 lives = info["lives"]
                 shaped_reward = np.sign(reward) -1.0 if life_lost else np.sign(reward)
-                self.remember(state, action, shaped_reward, next_state, done)
+                self.remember(state, action, shaped_reward, next_state, terminated)
                 state = next_state
                 self.epsilon = max(self.epsilon_min, self.epsilon_decay * self.epsilon)
                 i += reward
                 step += 1
                 ep_steps += 1
-                if step > 50000 and step % 4 == 0:
-                    loss = self.replay(128, self.memory) # Increasing from 32
+                if step > self.learning_starts and step % self.train_freq == 0:
+                    loss = self.replay(self.batch_size, self.memory)
                     if loss is not None:
                         losses.append(loss)
-                if step % 10000 == 0:
+                if step % self.target_update == 0:
                     self.model_target.set_weights(self.model.get_weights())
 
             #while loop finished
-            print(f'Steps completed before termination {step} - epsilon: {self.epsilon} - reward {i}')
             scores.append(i)
             mean_score = np.mean(scores)
             avg_scores.append(mean_score)
@@ -278,18 +343,21 @@ class DQN:
             csv_file.flush()                       # so the file is up to date if the run crashes
             log.info(f"ep {e}  steps {step}  reward {i:.0f}  mean100 {mean_score:.1f}  "
                     f"eps {self.epsilon:.3f}  loss {mean_loss}")
-            if e % 50 == 0:
+            if e % 1000 == 0:
                 self.model.save(f"{RUN_DIR}/checkpoints/ep{e}.keras") # save our model
-            if mean_score > best_mean and step > 50000:
+            if mean_score > best_mean and step > self.learning_starts:
                 best_mean = mean_score
                 self.model.save(f"{RUN_DIR}/best.keras")
-                
+
             if len(scores) == scores.maxlen and mean_score >= self.threshold:
                 print('Solved after {} trials '.format(e))
                 break
-            if e % 5 == 0:
+            if step >= self.max_steps:
+                log.info(f"Reached {self.max_steps} steps after {e + 1} episodes")
+                break
+            if e % 100 == 0:
                 print('[Epoch {}] - Average Score: {} - epsilon: {}.'.format(e,mean_score,self.epsilon))
-                
+
         csv_file.close()
         self.model.save(f"{RUN_DIR}/final.keras")
         with open(f"{RUN_DIR}/history.pkl", "wb") as f:
@@ -297,20 +365,27 @@ class DQN:
         return avg_scores
 
 N_OUTPUTS = 6
-EPOCHS = 1000
-EPSILON = 0.99
-EPSILON_DECAY = 0.99999
-THRESHOLD = 1000
-EPSILON_MIN = 0.025
-LEARNING_RATE = 0.001
+EPOCHS = 30_000            # max episodes; training stops at EPOCHS or MAX_STEPS, whichever comes first
+MAX_STEPS = 5_000_000      # agent steps (x4 frame skip = 20M frames)
+EPSILON = 1.0
+EPSILON_MIN = 0.01
+EXPLORATION_STEPS = 1_000_000   # epsilon decays from EPSILON to EPSILON_MIN over the first 1M steps (20% of training)
+EPSILON_DECAY = (EPSILON_MIN / EPSILON) ** (1 / EXPLORATION_STEPS)   # ~0.9999954 per step
+THRESHOLD = 3000           # stop early if the 100-episode mean reaches this
+LEARNING_RATE = 0.0000625  # 6.25e-5, the standard Adam learning rate for long DQN runs
 ALPHA_DECAY = 0
 GAMMA = 0.99
+BUFFER_SIZE = 500_000      # ~17.5 GB of CPU RAM (uint8 frames)
+BATCH_SIZE = 32
+LEARNING_STARTS = 50_000   # fill the buffer with this many steps before training
+TRAIN_FREQ = 4             # one gradient update every 4 steps -> ~1.24M updates
+TARGET_UPDATE = 8_000      # steps between target network syncs (2,000 gradient updates)
 
 train_env = RecordVideo(
     env,
     video_folder=f"{RUN_DIR}/videos/training",
     name_prefix="space_invaders",
-    episode_trigger=lambda ep: ep % 50 == 0,   # episodes 0, 50, 100, 150
+    episode_trigger=lambda ep: ep % 1000 == 0,   # episodes 0, 1000, 2000, ...
 ) # Record episodes
 
 dqn = DQN(
@@ -326,24 +401,35 @@ dqn = DQN(
     threshold=THRESHOLD,
     alpha=LEARNING_RATE,
     alpha_decay=ALPHA_DECAY,
-    gamma=GAMMA
+    gamma=GAMMA,
+    max_steps=MAX_STEPS,
+    buffer_size=BUFFER_SIZE,
+    batch_size=BATCH_SIZE,
+    learning_starts=LEARNING_STARTS,
+    train_freq=TRAIN_FREQ,
+    target_update=TARGET_UPDATE,
 )
 
 with open(f"{RUN_DIR}/config.json", "w") as f:
-    json.dump({"epochs": EPOCHS, "epsilon": EPSILON, "epsilon_decay": EPSILON_DECAY,
-               "epsilon_min": EPSILON_MIN, "lr": LEARNING_RATE, "gamma": GAMMA,
-               "buffer": dqn.memory.maxlen}, f, indent=2)
-    
+    json.dump({"epochs": EPOCHS, "max_steps": MAX_STEPS, "epsilon": EPSILON,
+               "epsilon_decay": EPSILON_DECAY, "epsilon_min": EPSILON_MIN,
+               "exploration_steps": EXPLORATION_STEPS, "threshold": THRESHOLD,
+               "lr": LEARNING_RATE, "gamma": GAMMA, "buffer": BUFFER_SIZE,
+               "batch_size": BATCH_SIZE, "learning_starts": LEARNING_STARTS,
+               "train_freq": TRAIN_FREQ, "target_update": TARGET_UPDATE,
+               "double_dqn": True}, f, indent=2)
+
 avg_scores = dqn.train()
 
 train_env.close()   # flushes the last video to disk
 
-eval_env = gym.make("ALE/SpaceInvaders-v5", render_mode="rgb_array",frameskip=3)
+eval_env = gym.make("ALE/SpaceInvaders-v5", render_mode="rgb_array",frameskip=1)
 eval_env = AtariPreprocessing(eval_env,frame_skip=4,screen_size=84,grayscale_obs=True,scale_obs=True)
 eval_env = RecordVideo(eval_env, video_folder=f"{RUN_DIR}/videos/eval",
-                       name_prefix="trained", episode_trigger=lambda ep: True)
+                       name_prefix="trained", episode_trigger=lambda ep: ep < 3)
 
-for ep in range(3):
+eval_scores = []
+for ep in range(10):
     obs, info = eval_env.reset()
     state = combine_images(obs,obs)
     done, total = False, 0
@@ -353,7 +439,9 @@ for ep in range(3):
         state = combine_images(state,obs)
         total += reward
         done = terminated or truncated
+    eval_scores.append(total)
     print(f"Eval episode {ep}: score {total}")
+print(f"Mean eval score over 10 episodes: {np.mean(eval_scores):.1f}")
 
 eval_env.close()
 
