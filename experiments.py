@@ -300,7 +300,7 @@ def run_experiment(name, cfg, run_dir):
 
     train_env = make_env(cfg["frame_skip"], f"{run_dir}/videos/training", name,
                          lambda ep: ep % cfg["video_every"] == 0)
-    dqn = DQN(train_env, action_size=train_env.action_space.n)
+    dqn = DQN(train_env, action_size= int (train_env.action_space.n))
     avg_scores, steps, best_mean = dqn.train()
     train_env.close()   # flushes the last video to disk
 
